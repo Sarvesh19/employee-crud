@@ -58,7 +58,7 @@ jobs:
           if ! az mysql flexible-server show -g "$RG" -n "$MYSQL" -o none 2>/dev/null; then
             az mysql flexible-server create -g "$RG" -n "$MYSQL" -l "$LOC" \
               --admin-user "$MYSQL_ADMIN" --admin-password "$MYSQL_PASS" \
-              --sku-name Standard_B1ms --tier Burstable --version 8.0.21 \
+              --sku-name ${MYSQL_SKU:-Standard_B1ms} --tier ${MYSQL_TIER:-Burstable} --version 8.0.21 \
               --public-access 0.0.0.0 --yes -o none
           else
             echo "MySQL server exists"
