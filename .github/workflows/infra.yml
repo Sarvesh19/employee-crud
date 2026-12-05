@@ -25,9 +25,11 @@ jobs:
 
       - name: Register providers
         run: |
-          az provider register --namespace Microsoft.App --wait
-          az provider register --namespace Microsoft.OperationalInsights --wait
           az extension add --name containerapp --upgrade
+          for ns in Microsoft.App Microsoft.OperationalInsights Microsoft.ContainerRegistry Microsoft.DBforMySQL; do
+            echo "Registering $ns..."
+            az provider register --namespace "$ns" --wait
+          done
 
       - name: Create core resources
         run: |
