@@ -8,9 +8,8 @@ env:
   LOC: ${{ secrets.AZURE_LOCATION || 'eastus' }}
   ACR: ${{ secrets.ACR_NAME }}
   APP: ${{ secrets.CONTAINER_APP_NAME }}
+  MYSQL_APP: ${{ secrets.MYSQL_APP_NAME || 'employee-mysql' }}
   ENV_NAME: ${{ secrets.CONTAINERAPPS_ENV || 'employee-env' }}
-  MYSQL: ${{ secrets.MYSQL_SERVER_NAME }}
-  MYSQL_ADMIN: ${{ secrets.MYSQL_ADMIN_USER }}
   MYSQL_PASS: ${{ secrets.MYSQL_ADMIN_PASSWORD }}
   MYSQL_DB: employeedb
 
@@ -26,62 +25,61 @@ jobs:
       - name: Register providers
         run: |
           az extension add --name containerapp --upgrade
-          for ns in Microsoft.App Microsoft.OperationalInsights Microsoft.ContainerRegistry Microsoft.DBforMySQL; do
+          for ns in Microsoft.App Microsoft.OperationalInsights Microsoft.ContainerRegistry; do
             echo "Registering $ns..."
             az provider register --namespace "$ns" --wait
           done
 
-      - name: Create core resources
+      - name: Create resource group, ACR, Container Apps environment
         run: |
           set -e
-          echo "Creating resource group..."
           az group create -n "$RG" -l "$LOC" -o none
 
-          echo "Creating ACR..."
           if ! az acr show -n "$ACR" -g "$RG" -o none 2>/dev/null; then
             az acr create -n "$ACR" -g "$RG" --sku Basic --admin-enabled false -o none
           else
             echo "ACR exists"
           fi
 
-          echo "Creating Container Apps environment..."
           if ! az containerapp env show -n "$ENV_NAME" -g "$RG" -o none 2>/dev/null; then
             az containerapp env create -n "$ENV_NAME" -g "$RG" -l "$LOC" -o none
           else
             echo "Container Apps env exists"
           fi
 
-      - name: Create MySQL Flexible Server
+      - name: Create MySQL as a container (internal ingress)
         run: |
           set -e
-          echo "Creating MySQL flexible server (may take a few minutes)..."
-          if ! az mysql flexible-server show -g "$RG" -n "$MYSQL" -o none 2>/dev/null; then
-            az mysql flexible-server create -g "$RG" -n "$MYSQL" -l "$LOC" \
-              --admin-user "$MYSQL_ADMIN" --admin-password "$MYSQL_PASS" \
-              --sku-name ${MYSQL_SKU:-Standard_B1ms} --tier ${MYSQL_TIER:-Burstable} --version 8.0.21 \
-              --public-access 0.0.0.0 --yes -o none
+          if ! az containerapp show -n "$MYSQL_APP" -g "$RG" -o none 2>/dev/null; then
+            echo "Creating MySQL container app..."
+            az containerapp create -n "$MYSQL_APP" -g "$RG" --environment "$ENV_NAME" \
+              --image mysql:8.0 \
+              --ingress internal --transport tcp --target-port 3306 --exposed-port 3306 \
+              --cpu 0.5 --memory 1.0Gi \
+              --min-replicas 1 --max-replicas 1 \
+              --env-vars MYSQL_DATABASE="$MYSQL_DB" MYSQL_ROOT_PASSWORD="$MYSQL_PASS" \
+              -o none
           else
-            echo "MySQL server exists"
+            echo "MySQL container app exists"
           fi
-          az mysql flexible-server db create -g "$RG" --server-name "$MYSQL" --database-name "$MYSQL_DB" -o none 2>/dev/null || echo "DB exists"
-          az mysql flexible-server firewall-rule create -g "$RG" -n "$MYSQL" \
-            --rule-name AllowAzure --start-ip-address 0.0.0.0 --end-ip-address 0.0.0.0 -o none 2>/dev/null || echo "Firewall rule exists"
+          MYSQL_FQDN=$(az containerapp show -n "$MYSQL_APP" -g "$RG" --query properties.configuration.ingress.fqdn -o tsv)
+          echo "MySQL internal FQDN: $MYSQL_FQDN"
+          echo "MYSQL_FQDN=$MYSQL_FQDN" >> $GITHUB_ENV
 
-      - name: Create Container App
+      - name: Create app container app
         run: |
           set -e
-          echo "Creating Container App..."
           if ! az containerapp show -n "$APP" -g "$RG" -o none 2>/dev/null; then
             az containerapp create -n "$APP" -g "$RG" --environment "$ENV_NAME" \
               --image mcr.microsoft.com/k8se/quickstart:latest \
               --ingress external --target-port 8080 \
               --system-assigned -o none
           else
-            echo "Container App exists, ensuring identity"
+            echo "App exists, ensuring identity"
             az containerapp identity assign -n "$APP" -g "$RG" --system-assigned -o none 2>/dev/null || true
           fi
 
-      - name: Configure registry access + app env vars
+      - name: Configure ACR pull + DB env vars
         run: |
           set -e
           PRINCIPAL_ID=$(az containerapp identity show -n "$APP" -g "$RG" --query principalId -o tsv)
@@ -89,10 +87,9 @@ jobs:
           az role assignment create --assignee "$PRINCIPAL_ID" --role AcrPull --scope "$ACR_ID" -o none 2>/dev/null || echo "Role exists"
           az containerapp registry set -n "$APP" -g "$RG" --server "$ACR.azurecr.io" --identity system -o none
 
-          MYSQL_HOST=$(az mysql flexible-server show -g "$RG" -n "$MYSQL" --query fullyQualifiedDomainName -o tsv)
           az containerapp update -n "$APP" -g "$RG" --set-env-vars \
-            SPRING_DATASOURCE_URL="jdbc:mysql://${MYSQL_HOST}:3306/${MYSQL_DB}?createDatabaseIfNotExist=true&useSSL=true&serverTimezone=UTC" \
-            SPRING_DATASOURCE_USERNAME="$MYSQL_ADMIN" \
+            SPRING_DATASOURCE_URL="jdbc:mysql://${MYSQL_FQDN}:3306/${MYSQL_DB}?createDatabaseIfNotExist=true&useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=UTC" \
+            SPRING_DATASOURCE_USERNAME=root \
             SPRING_DATASOURCE_PASSWORD="$MYSQL_PASS" \
             SPRING_JPA_HIBERNATE_DDL_AUTO=update -o none
 
