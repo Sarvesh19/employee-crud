@@ -6,9 +6,9 @@ on:
   workflow_dispatch:
 
 env:
-  AZURE_CONTAINER_REGISTRY: ${{ secrets.ACR_NAME }}            # e.g. myacr12345 (no .azurecr.io)
-  CONTAINER_APP_NAME: ${{ secrets.CONTAINER_APP_NAME }}        # e.g. employee-api
-  RESOURCE_GROUP: ${{ secrets.AZURE_RESOURCE_GROUP }}         # e.g. rg-employee
+  AZURE_CONTAINER_REGISTRY: ${{ secrets.ACR_NAME }}
+  CONTAINER_APP_NAME: ${{ secrets.CONTAINER_APP_NAME }}
+  RESOURCE_GROUP: ${{ secrets.AZURE_RESOURCE_GROUP }}
   IMAGE_NAME: employee-crud
 
 jobs:
@@ -44,10 +44,28 @@ jobs:
           docker push ${{ env.AZURE_CONTAINER_REGISTRY }}.azurecr.io/${{ env.IMAGE_NAME }}:latest
           echo "IMAGE=$IMAGE" >> $GITHUB_ENV
 
+      - name: Wait for container app to be ready
+        run: |
+          az extension add --name containerapp --upgrade
+          for i in {1..30}; do
+            STATE=$(az containerapp show -n "${{ env.CONTAINER_APP_NAME }}" -g "${{ env.RESOURCE_GROUP }}" --query "properties.provisioningState" -o tsv 2>/dev/null || echo "Unknown")
+            echo "Provisioning state: $STATE"
+            if [ "$STATE" = "Succeeded" ]; then
+              exit 0
+            fi
+            if [ "$STATE" = "Failed" ]; then
+              echo "Container app is in Failed state; attempting update anyway."
+              exit 0
+            fi
+            echo "Waiting for active operation to finish... ($i/30)"
+            sleep 20
+          done
+          echo "Timed out waiting, attempting deploy anyway."
+
       - name: Deploy to Azure Container Apps
-        uses: azure/container-apps-deploy-action@v1
-        with:
-          acrName: ${{ env.AZURE_CONTAINER_REGISTRY }}
-          containerAppName: ${{ env.CONTAINER_APP_NAME }}
-          resourceGroup: ${{ env.RESOURCE_GROUP }}
-          imageToDeploy: ${{ env.IMAGE }}
+        run: |
+          az containerapp update \
+            -n "${{ env.CONTAINER_APP_NAME }}" \
+            -g "${{ env.RESOURCE_GROUP }}" \
+            --image "${{ env.IMAGE }}"
+          echo "App URL: https://$(az containerapp show -n "${{ env.CONTAINER_APP_NAME }}" -g "${{ env.RESOURCE_GROUP }}" --query properties.configuration.ingress.fqdn -o tsv)"
